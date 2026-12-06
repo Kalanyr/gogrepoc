@@ -21,7 +21,7 @@ import os
 import sys
 import threading
 import logging
-import html5lib
+import bs4
 import pprint
 import time
 import zipfile
@@ -49,16 +49,21 @@ import glob
 import tempfile
 import errno
 minPy2 = [2,7]
-minPy3 = [3,10]
+minPy3 = [3,11]
 specialPy3=[3,8]
 if sys.version_info[0] < 3:
     if sys.version_info[0] < minPy2[0] or sys.version_info[1] < minPy2[1]:
-        print("Your Python version is not supported, please update to Python 3 if possible and "+ str(minPy2[0]) + "." + str(minPy2[1]) + " if not." )
+        print("Your Python version is not supported, please update to Python 3 if possible and "+ str(minPy2[0]) + "." + str(minPy2[1]) + " if not." )        
         sys.exit(1)
+    else:
+        print("Python 2.7 support will likely be deprecated in the future, please contact the maintainer if you need this functionality. ")
 elif sys.version_info[0] < 4:
     if sys.version_info[0] <specialPy3[0] or sys.version_info[1] < specialPy3[1]:
         print("Your Python version is not supported, please update to "+ str(minPy3[0]) + "." + str(minPy3[1]) + "+ if possible and " +  str(specialPy3[0]) + "." + str(specialPy3[1]) + " if not (eg Windows 7 )" )
         sys.exit(1)
+    elif sys.version_info[0] == specialPy3[0] and sys.version_info[1] == specialPy3[1]:
+        print("Python 3.8 support will likely be deprecated in the future, please contact the maintainer if you need this functionality.")
+    
     elif sys.version_info[0] < minPy3[0] or sys.version_info[1] < minPy3[1]:
         print("Your Python version is not supported, please update to "+ str(minPy3[0]) + "." + str(minPy3[1]) + "+" )
         sys.exit(1)
@@ -177,6 +182,8 @@ HTTP_FETCH_DELAY = 1   # in seconds
 HTTP_RETRY_DELAY = 5   # in seconds #If you reduce this such that the wait between the first and third try is less than 10 seconds, you're gonna have a bad time with the 503 error. 
 HTTP_RETRY_COUNT = 4
 HTTP_TIMEOUT = 60
+DEFAULT_CHUNK_SIZE = 10 * 1024 * 1024 # ( 10 MiB )
+CHUNK_MAXIMUM_OVERRIDE = 1024 * 1024 * 1024# Ridiculous default ( 1 GiB) which does nothing, only set this to eg between  460 * 1024 and 920 * 1024 if you're on home grade ISDN or 180 * 1024 to 360 * 1024 if you're on dial-up. 
 
 HTTP_GAME_DOWNLOADER_THREADS = 4
 HTTP_PERM_ERRORCODES = (404, 403) #503 was in here GOG uses it as a request to wait for a bit when it's under stress. The time out appears to be ~10 seconds in such cases.  
@@ -2076,15 +2083,15 @@ def cmd_login(user, passwd):
     
     page_response = request(loginSession,GOG_AUTH_URL,args={'client_id':GOG_CLIENT_ID ,'redirect_uri': GOG_GALAXY_REDIRECT_URL + '?origin=client','response_type': 'code','layout':'client2'})
     # fetch the login token
-    etree = html5lib.parse(page_response.text, namespaceHTMLElements=False)
+    soup = bs4.BeautifulSoup(page_response.text, "html.parser")
     # Bail if we find a request for a reCAPTCHA *in the login form*
-    loginForm = etree.find('.//form[@name="login"]')
-    if (loginForm is None) or len(loginForm.findall('.//div[@class="g-recaptcha form__recaptcha"]')) > 0 or  len(loginForm.findall('.//ol[@class="form__fieldset form__fieldset--captcha"]')) > 0:
+    loginForm = soup.select_one('form[name="login"]')
+    if ( loginForm is None ) or loginForm.select_one(".g-recaptcha, .form__fieldset--captcha") is not None:
         if loginForm is None:
             error("Could not locate login form on login page to test for reCAPTCHA, please contact the maintainer. In the meantime use a browser (Firefox recommended) to sign in at the below url and then copy & paste the full URL")
         else:
             error("gog is asking for a reCAPTCHA :(  Please use a browser (Firefox recommended) to sign in at the below url and then copy & paste the full URL")
-        error(page_response.url)
+        error(page_response.url)  #Should be able to try and facilitate sign in from here and then fall back to this. Need to adjust above message content or position! Suggest trying explicit fallback order ( main page, backup page, then manual)
         inputUrl  = input("Signed In URL: ")
         try:
             parsed = urlparse(inputUrl)    
@@ -2092,11 +2099,10 @@ def cmd_login(user, passwd):
             token_data['login_code'] = query_parsed['code']
         except Exception:
             error("Could not parse entered URL. Try again later or report to the maintainer")
-            return 
-    for elm in etree.findall('.//input'):
-        if elm.attrib['id'] == 'login__token':
-            token_data['login_token'] = elm.attrib['value']
-            break
+            return
+    elm = soup.find('input', id='login__token')
+    if elm is not None:
+        token_data['login_token'] = elm['value']            
             
     if not token_data['login_code']:        
 
@@ -2105,19 +2111,18 @@ def cmd_login(user, passwd):
                                                    'login[password]': token_data['passwd'],
                                                    'login[login]': '',
                                                    'login[_token]': token_data['login_token']}) 
-        etree = html5lib.parse(page_response.text, namespaceHTMLElements=False)
+                                                   
+        soup = bs4.BeautifulSoup(page_response.text, "html.parser")
         if 'totp' in page_response.url:
             token_data['totp_url'] = page_response.url
-            for elm in etree.findall('.//input'):
-                if elm.attrib['id'] == 'two_factor_totp_authentication__token':
-                    token_data['totp_token'] = elm.attrib['value']
-                    break
+            elm = soup.find('input', id='two_factor_totp_authentication__token')
+            if elm is not None:
+                token_data['totp_token'] = elm['value']  
         elif 'two_step' in page_response.url:
             token_data['two_step_url'] = page_response.url
-            for elm in etree.findall('.//input'):
-                if elm.attrib['id'] == 'second_step_authentication__token':
-                    token_data['two_step_token'] = elm.attrib['value']
-                    break
+            elm = soup.find('input', id='second_step_authentication__token')
+            if elm is not None:
+                token_data['two_step_token'] = elm['value']
         elif 'on_login_success' in page_response.url:
             parsed = urlparse(page_response.url)    
             query_parsed = parse_qs(parsed.query)
@@ -3429,14 +3434,14 @@ def cmd_download(savedir, skipextras,skipids, dryrun, ids,os_list, lang_list,ski
         response.close()
 
     # work item I/O loop
-    def ioloop(tid, path, response, out):
+    def ioloop(tid, path, response, out, chunk_size):
         #info("Entering I/O Loop - " + path)
         sz, t0 = True, time.time()
         dlsz = 0
         responseTimer = threading.Timer(HTTP_TIMEOUT,killresponse,[response])
         responseTimer.start()
         try:
-            for chunk in response.iter_content(chunk_size=4*1024):
+            for chunk in response.iter_content(chunk_size=min(chunk_size,CHUNK_MAXIMUM_OVERRIDE)):
                 responseTimer.cancel()
                 if (chunk):
                     t = time.time()
@@ -3619,7 +3624,7 @@ def cmd_download(savedir, skipextras,skipids, dryrun, ids,os_list, lang_list,ski
                         actual_no_of_chunks = len(list(chunk_tree))
                         if (expected_no_of_chunks != actual_no_of_chunks):
                             with lock:
-                                error("XML verification chunk data for %s is not sane skipping." % name)
+                                error("XML verification chunk data for %s is not consistent skipping." % name)
                         else: 
                             succeed = True
                             for elem in list(chunk_tree):
@@ -3654,7 +3659,7 @@ def cmd_download(savedir, skipextras,skipids, dryrun, ids,os_list, lang_list,ski
                                                     else:
                                                         out.seek(start)
                                                         assert out.tell() == start
-                                                        dlsz = ioloop(tid, path, response, out)
+                                                        dlsz = ioloop(tid, path, response, out,(end - start) + 1)
                                                         if (dlsz == (end - start)+1 and out.tell() == end + 1):
                                                             downloadSegmentSuccess= True;
                                                             succeed = succeed and True
@@ -3697,7 +3702,7 @@ def cmd_download(savedir, skipextras,skipids, dryrun, ids,os_list, lang_list,ski
                                 else:
                                     out.seek(start)
                                     assert out.tell() == start
-                                    dlsz = ioloop(tid, path, response, out)
+                                    dlsz = ioloop(tid, path, response, out, DEFAULT_CHUNK_SIZE)
                                     if (dlsz == (end - start)+1 and out.tell() == end + 1):
                                         downloadSuccess= True;
                                         succeed = True
@@ -3787,8 +3792,9 @@ def cmd_download(savedir, skipextras,skipids, dryrun, ids,os_list, lang_list,ski
                 bps = sum(szs/ts for szs, ts in list(flows.values()) if ts > 0)
                 info('%10s %8.1fMB/s %2dx  %s' % \
                     (megs(sizes[path]), bps / 1024.0**2, len(flows), "%s/%s" % (os.path.basename(os.path.split(path)[0]), os.path.split(path)[1])))
-            if len(rates) != 0:  # only update if there's change
-                info('%s remaining' % gigs(left))
+            if len(rates == 0):      
+                info(' Connection is still alive.')
+            info('%s remaining' % gigs(left))
             rates.clear()
 
     # process work items with a thread pool
