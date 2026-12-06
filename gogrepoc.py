@@ -21,7 +21,7 @@ import os
 import sys
 import threading
 import logging
-import html5lib
+import bs4
 import pprint
 import time
 import zipfile
@@ -49,16 +49,21 @@ import glob
 import tempfile
 import errno
 minPy2 = [2,7]
-minPy3 = [3,10]
+minPy3 = [3,11]
 specialPy3=[3,8]
 if sys.version_info[0] < 3:
     if sys.version_info[0] < minPy2[0] or sys.version_info[1] < minPy2[1]:
-        print("Your Python version is not supported, please update to Python 3 if possible and "+ str(minPy2[0]) + "." + str(minPy2[1]) + " if not." )
+        print("Your Python version is not supported, please update to Python 3 if possible and "+ str(minPy2[0]) + "." + str(minPy2[1]) + " if not." )        
         sys.exit(1)
+    else:
+        print("Python 2.7 support will likely be deprecated in the future, please contact the maintainer if you need this functionality. ")
 elif sys.version_info[0] < 4:
     if sys.version_info[0] <specialPy3[0] or sys.version_info[1] < specialPy3[1]:
         print("Your Python version is not supported, please update to "+ str(minPy3[0]) + "." + str(minPy3[1]) + "+ if possible and " +  str(specialPy3[0]) + "." + str(specialPy3[1]) + " if not (eg Windows 7 )" )
         sys.exit(1)
+    elif sys.version_info[0] == specialPy3[0] and sys.version_info[1] == specialPy3[1]:
+        print("Python 3.8 support will likely be deprecated in the future, please contact the maintainer if you need this functionality.")
+    
     elif sys.version_info[0] < minPy3[0] or sys.version_info[1] < minPy3[1]:
         print("Your Python version is not supported, please update to "+ str(minPy3[0]) + "." + str(minPy3[1]) + "+" )
         sys.exit(1)
@@ -177,6 +182,8 @@ HTTP_FETCH_DELAY = 1   # in seconds
 HTTP_RETRY_DELAY = 5   # in seconds #If you reduce this such that the wait between the first and third try is less than 10 seconds, you're gonna have a bad time with the 503 error. 
 HTTP_RETRY_COUNT = 4
 HTTP_TIMEOUT = 60
+DEFAULT_CHUNK_SIZE = 10 * 1024 * 1024 # ( 10 MiB )
+CHUNK_MAXIMUM_OVERRIDE = 1024 * 1024 * 1024# Ridiculous default ( 1 GiB) which does nothing, only set this to eg between  460 * 1024 and 920 * 1024 if you're on home grade ISDN or 180 * 1024 to 360 * 1024 if you're on dial-up. 
 
 HTTP_GAME_DOWNLOADER_THREADS = 4
 HTTP_PERM_ERRORCODES = (404, 403) #503 was in here GOG uses it as a request to wait for a bit when it's under stress. The time out appears to be ~10 seconds in such cases.  
@@ -923,7 +930,8 @@ def handle_game_renames(savedir,gamesdb,dryrun):
     orphan_root_dir = os.path.join(savedir, ORPHAN_DIR_NAME)
     if not os.path.isdir(orphan_root_dir):
         os.makedirs(orphan_root_dir)
-
+    have_renamed = False;
+    
     for game in gamesdb:
         try:
             _ = game.galaxyDownloads
@@ -958,6 +966,8 @@ def handle_game_renames(savedir,gamesdb,dryrun):
                     info('  -> renaming directory "{}" -> "{}"'.format(src_dir, dst_dir))            
                     if not dryrun:                    
                         move_with_increment_on_clash(src_dir,dst_dir)
+                        game.old_folder_name = None #only once
+                        have_renamed = True;
                 except Exception: 
                     error('    -> rename failed "{}" -> "{}"'.format(game.old_folder_name, game.folder_name))
         for item in game.downloads+game.galaxyDownloads+game.sharedDownloads+game.extras:
@@ -971,24 +981,36 @@ def handle_game_renames(savedir,gamesdb,dryrun):
                 src_file =  os.path.join(game_dir,item.old_name)
                 dst_file =  os.path.join(game_dir,item.name)
                 if os.path.isfile(src_file):
+                    already_exists = False;
                     try:
                         if os.path.exists(dst_file):
-                            warn("orphaning destination clash '{}'".format(dst_file))
-                            dest_dir = os.path.join(orphan_root_dir, game.folder_name)
-                            if not os.path.isdir(dest_dir):
+                            if item.size is not None and item.md5 is not None and item.size == os.path.getsize(dst_file) and item.md5 == hashfile(dst_file):
+                                already_exists = True;
+                            else:                            
+                                warn("orphaning destination clash '{}'".format(dst_file))
+                                dest_dir = os.path.join(orphan_root_dir, game.folder_name)
+                                if not os.path.isdir(dest_dir):
+                                    if not dryrun:
+                                        os.makedirs(dest_dir)
                                 if not dryrun:
-                                    os.makedirs(dest_dir)
+                                    move_with_increment_on_clash(dst_file, os.path.join(dest_dir,item.name))
+                        if (already_exists):
+                            info('  -> skipping renaming file "{}" -> "{} as {} already exists and has the correct size and MD5 hash"'.format(src_file, dst_file, dst_file) )
                             if not dryrun:
-                                move_with_increment_on_clash(dst_file, os.path.join(dest_dir,item.name))
-                        info('  -> renaming file "{}" -> "{}"'.format(src_file, dst_file))
-                        if not dryrun:
-                            move_with_increment_on_clash(src_file,dst_file)
-                            item.old_name = None #only once
+                                item.old_name = None #Clear, so we don't keep retrying
+                                have_renamed = True; #Not technically true but it is true that a manifest commit should be forced.
+                        else:    
+                            info('  -> renaming file "{}" -> "{}"'.format(src_file, dst_file))
+                            if not dryrun:
+                                move_with_increment_on_clash(src_file,dst_file)
+                                item.old_name = None #only once
+                                have_renamed = True;
                     except Exception:
                         error('    -> rename failed "{}" -> "{}"'.format(src_file, dst_file))
                         if not dryrun:
                             item.prev_verified = False
-                    
+                            have_renamed = True; #Not technically true but it is true that a manifest commit should be forced.
+    return have_renamed
             
 
 def handle_game_updates(olditem, newitem,strict, update_downloads_strict, update_extras_strict):
@@ -1794,8 +1816,7 @@ def append_xml_extension_to_url_path(url):
         encoded_query = urlencode(parsed_query,doseq=True)
         parsed = parsed._replace(query=encoded_query) 
     except KeyError:
-            warn("Could not locate query param 'prefix', the URL format for MD5s has probably changed again. Please report to the maintainer (unless it is September 2026 in which case the new CDN is probably not live for you yet and you can ignore this).")
-    
+            debug("Could not locate query param 'prefix'. This is a debug output indicating the cause of following MD5 warning/errors (if any), if no such errors follow, this is not relevant (GOG is using a server for which the original/fallback server parsing works).")
     return urlunparse(parsed._replace(path = parsed.path + ".xml")).replace('%28','(').replace('%29',')').replace('%2F','/') #Thanks to pasbeg
 
 def process_argv(argv):
@@ -2062,15 +2083,15 @@ def cmd_login(user, passwd):
     
     page_response = request(loginSession,GOG_AUTH_URL,args={'client_id':GOG_CLIENT_ID ,'redirect_uri': GOG_GALAXY_REDIRECT_URL + '?origin=client','response_type': 'code','layout':'client2'})
     # fetch the login token
-    etree = html5lib.parse(page_response.text, namespaceHTMLElements=False)
+    soup = bs4.BeautifulSoup(page_response.text, "html.parser")
     # Bail if we find a request for a reCAPTCHA *in the login form*
-    loginForm = etree.find('.//form[@name="login"]')
-    if (loginForm is None) or len(loginForm.findall('.//div[@class="g-recaptcha form__recaptcha"]')) > 0:
+    loginForm = soup.select_one('form[name="login"]')
+    if ( loginForm is None ) or loginForm.select_one(".g-recaptcha, .form__fieldset--captcha") is not None:
         if loginForm is None:
             error("Could not locate login form on login page to test for reCAPTCHA, please contact the maintainer. In the meantime use a browser (Firefox recommended) to sign in at the below url and then copy & paste the full URL")
         else:
             error("gog is asking for a reCAPTCHA :(  Please use a browser (Firefox recommended) to sign in at the below url and then copy & paste the full URL")
-        error(page_response.url)
+        error(page_response.url)  #Should be able to try and facilitate sign in from here and then fall back to this. Need to adjust above message content or position! Suggest trying explicit fallback order ( main page, backup page, then manual)
         inputUrl  = input("Signed In URL: ")
         try:
             parsed = urlparse(inputUrl)    
@@ -2078,11 +2099,10 @@ def cmd_login(user, passwd):
             token_data['login_code'] = query_parsed['code']
         except Exception:
             error("Could not parse entered URL. Try again later or report to the maintainer")
-            return 
-    for elm in etree.findall('.//input'):
-        if elm.attrib['id'] == 'login__token':
-            token_data['login_token'] = elm.attrib['value']
-            break
+            return
+    elm = soup.find('input', id='login__token')
+    if elm is not None:
+        token_data['login_token'] = elm['value']            
             
     if not token_data['login_code']:        
 
@@ -2091,19 +2111,18 @@ def cmd_login(user, passwd):
                                                    'login[password]': token_data['passwd'],
                                                    'login[login]': '',
                                                    'login[_token]': token_data['login_token']}) 
-        etree = html5lib.parse(page_response.text, namespaceHTMLElements=False)
+                                                   
+        soup = bs4.BeautifulSoup(page_response.text, "html.parser")
         if 'totp' in page_response.url:
             token_data['totp_url'] = page_response.url
-            for elm in etree.findall('.//input'):
-                if elm.attrib['id'] == 'two_factor_totp_authentication__token':
-                    token_data['totp_token'] = elm.attrib['value']
-                    break
+            elm = soup.find('input', id='two_factor_totp_authentication__token')
+            if elm is not None:
+                token_data['totp_token'] = elm['value']  
         elif 'two_step' in page_response.url:
             token_data['two_step_url'] = page_response.url
-            for elm in etree.findall('.//input'):
-                if elm.attrib['id'] == 'second_step_authentication__token':
-                    token_data['two_step_token'] = elm.attrib['value']
-                    break
+            elm = soup.find('input', id='second_step_authentication__token')
+            if elm is not None:
+                token_data['two_step_token'] = elm['value']
         elif 'on_login_success' in page_response.url:
             parsed = urlparse(page_response.url)    
             query_parsed = parse_qs(parsed.query)
@@ -2951,7 +2970,10 @@ def cmd_download(savedir, skipextras,skipids, dryrun, ids,os_list, lang_list,ski
             error('no game found')      
         exit(1)
 
-    handle_game_renames(savedir,items,dryrun)
+    commit_manifest = handle_game_renames(savedir,items,dryrun)
+    if commit_manifest:
+        if not dryrun: # Guard should be unncessary but manifest is important enough not to risk it 
+           save_manifest(all_items)    
 
     #writable_items = load_manifest() #Load unchanged item list, so we don't save the filtering stuff.
     all_items_by_id = {}
@@ -3409,13 +3431,12 @@ def cmd_download(savedir, skipextras,skipids, dryrun, ids,os_list, lang_list,ski
     info('-'*60)
     
     # work item I/O loop
-    # Stalls are caught by the HTTP_TIMEOUT read timeout set in request(), which surfaces as a ConnectionError below.
-    def ioloop(tid, path, response, out):
+    def ioloop(tid, path, response, out, chunk_size):
         #info("Entering I/O Loop - " + path)
         sz, t0 = True, time.time()
         dlsz = 0
         try:
-            for chunk in response.iter_content(chunk_size=64*1024):
+            for chunk in response.iter_content(chunk_size=min(chunk_size,CHUNK_MAXIMUM_OVERRIDE)):
                 if (chunk):
                     t = time.time()
                     out.write(chunk)
@@ -3594,7 +3615,7 @@ def cmd_download(savedir, skipextras,skipids, dryrun, ids,os_list, lang_list,ski
                         actual_no_of_chunks = len(list(chunk_tree))
                         if (expected_no_of_chunks != actual_no_of_chunks):
                             with lock:
-                                error("XML verification chunk data for %s is not sane skipping." % name)
+                                error("XML verification chunk data for %s is not consistent skipping." % name)
                         else: 
                             succeed = True
                             for elem in list(chunk_tree):
@@ -3629,7 +3650,7 @@ def cmd_download(savedir, skipextras,skipids, dryrun, ids,os_list, lang_list,ski
                                                     else:
                                                         out.seek(start)
                                                         assert out.tell() == start
-                                                        dlsz = ioloop(tid, path, response, out)
+                                                        dlsz = ioloop(tid, path, response, out,(end - start) + 1)
                                                         if (dlsz == (end - start)+1 and out.tell() == end + 1):
                                                             downloadSegmentSuccess= True;
                                                             succeed = succeed and True
@@ -3672,7 +3693,7 @@ def cmd_download(savedir, skipextras,skipids, dryrun, ids,os_list, lang_list,ski
                                 else:
                                     out.seek(start)
                                     assert out.tell() == start
-                                    dlsz = ioloop(tid, path, response, out)
+                                    dlsz = ioloop(tid, path, response, out, DEFAULT_CHUNK_SIZE)
                                     if (dlsz == (end - start)+1 and out.tell() == end + 1):
                                         downloadSuccess= True;
                                         succeed = True
@@ -3762,8 +3783,9 @@ def cmd_download(savedir, skipextras,skipids, dryrun, ids,os_list, lang_list,ski
                 bps = sum(szs/ts for szs, ts in list(flows.values()) if ts > 0)
                 info('%10s %8.1fMB/s %2dx  %s' % \
                     (megs(sizes[path]), bps / 1024.0**2, len(flows), "%s/%s" % (os.path.basename(os.path.split(path)[0]), os.path.split(path)[1])))
-            if len(rates) != 0:  # only update if there's change
-                info('%s remaining' % gigs(left))
+            if len(rates == 0):      
+                info(' Connection is still alive.')
+            info('%s remaining' % gigs(left))
             rates.clear()
 
     # process work items with a thread pool
@@ -3988,8 +4010,9 @@ def cmd_verify(gamedir, skipextras, skipids,  check_md5, check_filesize, check_z
         formattedSkipFiles = "'" + "', '".join(skipfiles) + "'"
         info("skipping files that match: {%s}" % formattedSkipFiles)
     
-    handle_game_renames(gamedir,items,False)
-        
+    commit_manifest = handle_game_renames(gamedir,items,False)
+    if commit_manifest:
+        save_manifest(items)
     
     if clean_on_fail:
         # create orphan root dir
@@ -4248,9 +4271,9 @@ def cmd_trash(cleandir,installers,images,folders,relaxed,dryrun):
             if folders:
                 if relaxed or os.path.isdir(reference_dir):
                     try:
+                        info("Deleting " + testdir)
                         if (not dryrun):
                             shutil.rmtree(testdir)
-                        info("Deleting " + testdir)
                     except Exception:
                         error("Failed to delete directory: " + testdir)
             if os.path.isdir(testdir): 
@@ -4259,10 +4282,10 @@ def cmd_trash(cleandir,installers,images,folders,relaxed,dryrun):
                     images_folder = os.path.join(testdir,IMAGES_DIR_NAME)
                     if os.path.isdir(images_folder):
                         if relaxed or os.path.isdir(os.path.join(reference_dir,IMAGES_DIR_NAME)):
+                            info("Deleting " + images_folder )
                             if (not dryrun):
                                 shutil.rmtree(images_folder)
                                 refresh_contents=True
-                            info("Deleting " + images_folder )
                 if (refresh_contents):
                     contents = os.listdir(testdir)
                     refresh_contents = False
@@ -4270,10 +4293,10 @@ def cmd_trash(cleandir,installers,images,folders,relaxed,dryrun):
                     deletecontents = [x for x in contents if (len(x.rsplit(os.extsep,1)) > 1 and (os.extsep + x.rsplit(os.extsep,1)[1]) in INSTALLERS_EXT)]
                     for content in deletecontents:
                         contentpath = os.path.join(testdir,content)
+                        info("Deleting " + contentpath )
                         if (not dryrun):
                             os.remove(contentpath)
                             refresh_contents=True
-                        info("Deleting " + contentpath )
                 if (refresh_contents):
                     contents = os.listdir(testdir)
                     refresh_contents = False
@@ -4285,10 +4308,10 @@ def cmd_trash(cleandir,installers,images,folders,relaxed,dryrun):
                         reference_content_path = os.path.join(reference_dir,content)
                         if os.path.isfile(reference_content_path):
                             if relaxed or ( os.path.getsize(content_path) == os.path.getsize(reference_content_path) and hashfile(content_path) == hashfile(reference_content_path)):
+                                info("Deleting " + content_path )                          
                                 if (not dryrun):
                                     os.remove(content_path)
                                     refresh_contents=True
-                                info("Deleting " + content_path )                          
                 if (refresh_contents):
                     contents = os.listdir(testdir)
                     refresh_contents = False
@@ -4348,7 +4371,11 @@ def cmd_clean(cleandir, dryrun):
             os.makedirs(orphan_root_dir)
 
     info("scanning local directories within '{}'...".format(cleandir))
-    handle_game_renames(cleandir,items,dryrun)
+    commit_manifest = handle_game_renames(cleandir,items,dryrun)
+    if commit_manifest:
+        if not dryrun: # Guard should be unncessary but manifest is important enough not to risk it 
+           save_manifest(items)
+
     for cur_dir in sorted(os.listdir(cleandir)):
         changed_game_items = {}
         cur_fulldir = os.path.join(cleandir, cur_dir)
