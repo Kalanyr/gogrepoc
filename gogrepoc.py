@@ -3439,6 +3439,7 @@ def cmd_download(savedir, skipextras,skipids, dryrun, ids,os_list, lang_list,ski
         sz, t0 = True, time.time()
         dlsz = 0
         deprecatedCodePath = ( sys.version_info[0] <= 2 ) or ((sys.version_info[0] == minPy3[0]) and (sys.version_info[1] < minPy3[1])) # Trial eliminating Timer on " new " Python versions.
+        responseTimer = None
         if (deprecatedCodePath): 
             responseTimer = threading.Timer(HTTP_TIMEOUT,killresponse,[response])
             responseTimer.start()
@@ -3797,7 +3798,7 @@ def cmd_download(savedir, skipextras,skipids, dryrun, ids,os_list, lang_list,ski
                 bps = sum(szs/ts for szs, ts in list(flows.values()) if ts > 0)
                 info('%10s %8.1fMB/s %2dx  %s' % \
                     (megs(sizes[path]), bps / 1024.0**2, len(flows), "%s/%s" % (os.path.basename(os.path.split(path)[0]), os.path.split(path)[1])))
-            if len(rates == 0):      
+            if len(rates) == 0:      
                 info(' Connection is still alive.')
             info('%s remaining' % gigs(left))
             rates.clear()
